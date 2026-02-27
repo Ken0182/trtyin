@@ -1,0 +1,10 @@
+{
+  "note": "Toy transformer configuration seed file. Weights are generated deterministically in code.",
+  "seed": 1337,
+  "vocab_size": 512,
+  "max_seq_len": 64,
+  "d_model": 64,
+  "heads": 4,
+  "layers": 2,
+  "d_ff": 128
+}
