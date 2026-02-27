@@ -9,6 +9,12 @@ namespace explainer::viz {
 
 struct TreeRenderResult {
   int clicked_node = -1;
+  int hovered_node = -1;
+};
+
+struct TreeRenderOptions {
+  bool show_layout_debug = false;
+  bool show_coordinates = false;
 };
 
 class TreeRenderer {
@@ -23,7 +29,8 @@ class TreeRenderer {
                         decode::DecodeTree& tree,
                         const model::Tokenizer& tokenizer,
                         int selected_node,
-                        float dt);
+                        float dt,
+                        const TreeRenderOptions& options = {});
 
  private:
   Camera2D camera_{};

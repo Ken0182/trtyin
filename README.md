@@ -3,7 +3,7 @@
 Interactive desktop app that teaches GPT-style **inference mechanics** with:
 
 1. **Attention Web** (token-to-token self-attention graph + heatmap)
-2. **Decoding Tree** (greedy / top-k / top-p / beam search branching)
+2. **Decoding Tree** (greedy / top-k / top-p / top-k+nucleus / beam branching)
 3. **Walkthrough** (step-by-step inference stages)
 
 This is a toy-but-mechanically-correct transformer for educational use. It is not trained on real GPT weights.
@@ -99,6 +99,16 @@ cmake --build build --config Release
 - Curved edges = attention weights
 - Hover token to highlight incoming/outgoing edges
 - Heatmap for attention matrix
+- Token class colors + legend (`special/word/number/punctuation/unknown`)
+- Token span labels (`[start,end)`)
+- Draggable token nodes for interactive layout exploration
+- Attention playground:
+  - window mask
+  - distance bias
+  - head gating sliders
+- Embedding split links:
+  - token embedding (solid style)
+  - positional embedding (dashed style)
 
 ### Walkthrough tab
 
@@ -110,6 +120,8 @@ cmake --build build --config Release
   - logits / next-token distribution
 - Educational caption per stage
 - Residual summary bars per token
+- Tokenization table with class + span metadata
+- Separate token-vs-position embedding norm bars
 
 ### Decoding Tree tab
 
@@ -117,12 +129,29 @@ cmake --build build --config Release
   - Greedy
   - Top-k
   - Top-p (nucleus)
+  - Top-k + Top-p (nucleus on top-k set)
   - Beam search
 - Temperature scaling
 - Expand selected node
 - Beam mode shows **kept** vs **pruned** branches
 - Pan/zoom camera and click nodes to focus
 - Breadcrumb navigation for selected sequence
+- Safety hardening:
+  - stable probability handling
+  - clamped `k` and `p`
+  - non-empty candidate guarantees
+  - argmax fallback on invalid/empty distributions
+- Tree safety:
+  - stable ID-based nodes
+  - max-depth and max-node caps
+  - layout debug overlay + coordinate display
+
+### Tokenizer editor
+
+- In-app tokenization rule editor with live preview
+- Toggle lowercase/splitting/apostrophe/underscore behavior
+- Preview includes token text, span, class, and vocab ID
+- Apply edited text/rules directly to prompt
 
 ---
 
@@ -139,3 +168,4 @@ cmake --build build --config Release
 - Tokenizer is simple whitespace + punctuation splitting.
 - Model weights are deterministic random values (or optional JSON seed/config).
 - Sequence length defaults to 64 tokens for interactive frame rates.
+- Decoding implementation is defensive against NaNs/invalid probability rows.

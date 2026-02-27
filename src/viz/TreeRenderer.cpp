@@ -87,7 +87,8 @@ TreeRenderResult TreeRenderer::Draw(const Rectangle& bounds,
                                     decode::DecodeTree& tree,
                                     const model::Tokenizer& tokenizer,
                                     int selected_node,
-                                    float dt) {
+                                    float dt,
+                                    const TreeRenderOptions& options) {
   TreeRenderResult result;
 
   camera_.offset = {bounds.x + bounds.width * 0.5f, bounds.y + 48.0f};
@@ -175,6 +176,9 @@ TreeRenderResult TreeRenderer::Draw(const Rectangle& bounds,
     const float dx = world_mouse.x - node.x;
     const float dy = world_mouse.y - node.y;
     const bool hover = mouse_in_bounds && (dx * dx + dy * dy) <= (kRadius * kRadius);
+    if (hover) {
+      result.hovered_node = node.id;
+    }
 
     Color fill = node.pruned ? Color{130, 72, 72, 255} : Color{75, 130, 225, 255};
     if (node.id == selected_node) {
@@ -201,12 +205,28 @@ TreeRenderResult TreeRenderer::Draw(const Rectangle& bounds,
              10,
              Fade(WHITE, 0.8f));
 
+    if (options.show_layout_debug) {
+      DrawLineEx({node.x, node.y}, {node.target_x, node.target_y}, 1.0f, Fade(ORANGE, 0.5f));
+      DrawCircleV({node.target_x, node.target_y}, 3.0f, Fade(ORANGE, 0.75f));
+      if (options.show_coordinates) {
+        const std::string xy = "(" + std::to_string(static_cast<int>(node.x)) + "," +
+                               std::to_string(static_cast<int>(node.y)) + ")";
+        DrawText(xy.c_str(), static_cast<int>(node.x + 20), static_cast<int>(node.y - 24), 10, Fade(WHITE, 0.85f));
+      }
+    }
+
     if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
       result.clicked_node = node.id;
     }
   }
 
   EndMode2D();
+  if (options.show_layout_debug) {
+    const std::string debug = "layout debug: nodes=" + std::to_string(tree.node_count()) +
+                              " maxDepth=" + std::to_string(tree.max_depth()) +
+                              " maxNodes=" + std::to_string(tree.max_nodes());
+    DrawText(debug.c_str(), static_cast<int>(bounds.x + 8), static_cast<int>(bounds.y + 8), 13, {200, 210, 240, 255});
+  }
   DrawRectangleLinesEx(bounds, 1.0f, {80, 84, 99, 220});
   EndScissorMode();
 

@@ -28,7 +28,11 @@ struct LayerTrace {
 
 struct ForwardTrace {
   std::vector<int> token_ids;
-  Matrix token_embeddings;  // [token][d_model]
+  Matrix token_embeddings;              // [token][d_model] = token + position
+  Matrix token_embedding_component;     // [token][d_model]
+  Matrix positional_embedding_component;  // [token][d_model]
+  std::vector<float> token_embedding_norms;     // [token]
+  std::vector<float> positional_embedding_norms; // [token]
   std::vector<LayerTrace> layers;
   std::vector<float> final_hidden;  // [d_model]
   std::vector<float> logits;        // [vocab]

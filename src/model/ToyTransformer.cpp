@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <regex>
@@ -22,22 +23,46 @@ std::vector<float> Softmax(const std::vector<float>& logits) {
     return {};
   }
 
-  const float max_value = *std::max_element(logits.begin(), logits.end());
+  float max_value = -std::numeric_limits<float>::infinity();
+  int argmax_idx = 0;
+  bool saw_finite = false;
+  for (size_t i = 0; i < logits.size(); ++i) {
+    if (std::isfinite(logits[i]) && logits[i] > max_value) {
+      max_value = logits[i];
+      argmax_idx = static_cast<int>(i);
+      saw_finite = true;
+    }
+  }
+
   std::vector<float> exps(logits.size(), 0.0f);
+  if (!saw_finite) {
+    exps[argmax_idx] = 1.0f;
+    return exps;
+  }
+
   float sum = 0.0f;
   for (size_t i = 0; i < logits.size(); ++i) {
-    exps[i] = std::exp(logits[i] - max_value);
+    if (!std::isfinite(logits[i])) {
+      continue;
+    }
+    const float shifted = std::clamp(logits[i] - max_value, -80.0f, 80.0f);
+    exps[i] = std::exp(shifted);
     sum += exps[i];
   }
 
-  if (sum <= 0.0f) {
-    const float uniform = 1.0f / static_cast<float>(logits.size());
-    std::fill(exps.begin(), exps.end(), uniform);
+  if (!std::isfinite(sum) || sum <= 0.0f) {
+    std::fill(exps.begin(), exps.end(), 0.0f);
+    exps[argmax_idx] = 1.0f;
     return exps;
   }
 
   for (float& v : exps) {
     v /= sum;
+    if (!std::isfinite(v)) {
+      std::fill(exps.begin(), exps.end(), 0.0f);
+      exps[argmax_idx] = 1.0f;
+      return exps;
+    }
   }
   return exps;
 }
@@ -226,13 +251,25 @@ ForwardTrace ToyTransformer::ForwardWithTrace(const std::vector<int>& token_ids)
   const int head_dim = d_model / n_heads;
 
   Matrix x = MakeMatrix(t_count, d_model, 0.0f);
+  trace.token_embedding_component = MakeMatrix(t_count, d_model, 0.0f);
+  trace.positional_embedding_component = MakeMatrix(t_count, d_model, 0.0f);
+  trace.token_embedding_norms.assign(t_count, 0.0f);
+  trace.positional_embedding_norms.assign(t_count, 0.0f);
   for (int t = 0; t < t_count; ++t) {
     const int safe_id = std::clamp(clipped[t], 0, config_.vocab_size - 1);
+    float token_sq = 0.0f;
+    float pos_sq = 0.0f;
     for (int d = 0; d < d_model; ++d) {
       const float token = token_embedding_[safe_id * d_model + d];
       const float pos = positional_embedding_[t * d_model + d];
+      trace.token_embedding_component[t][d] = token;
+      trace.positional_embedding_component[t][d] = pos;
       x[t][d] = token + pos;
+      token_sq += token * token;
+      pos_sq += pos * pos;
     }
+    trace.token_embedding_norms[t] = std::sqrt(token_sq / static_cast<float>(d_model));
+    trace.positional_embedding_norms[t] = std::sqrt(pos_sq / static_cast<float>(d_model));
   }
   trace.token_embeddings = x;
 
@@ -319,11 +356,18 @@ ForwardTrace ToyTransformer::ForwardWithTrace(const std::vector<int>& token_ids)
 
 std::vector<float> ToyTransformer::PredictNextTokenProbs(const std::vector<int>& token_ids,
                                                          float temperature) const {
-  const float clamped_temperature = std::max(0.05f, temperature);
+  float clamped_temperature = temperature;
+  if (!std::isfinite(clamped_temperature)) {
+    clamped_temperature = 1.0f;
+  }
+  clamped_temperature = std::max(0.05f, clamped_temperature);
   ForwardTrace trace = ForwardWithTrace(token_ids);
 
   std::vector<float> scaled_logits = trace.logits;
   for (float& logit : scaled_logits) {
+    if (!std::isfinite(logit)) {
+      logit = 0.0f;
+    }
     logit /= clamped_temperature;
   }
   return Softmax(scaled_logits);

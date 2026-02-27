@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
+#include <sstream>
 #include <string>
 
 #include <imgui.h>
@@ -18,6 +20,37 @@ std::string ToShortFloat(float value, int precision = 4) {
   return buffer;
 }
 
+ImVec4 TokenClassImColor(model::TokenClass token_class) {
+  switch (token_class) {
+    case model::TokenClass::kSpecial:
+      return ImVec4(0.82f, 0.60f, 1.0f, 1.0f);
+    case model::TokenClass::kWord:
+      return ImVec4(0.38f, 0.70f, 1.0f, 1.0f);
+    case model::TokenClass::kNumber:
+      return ImVec4(0.36f, 0.86f, 0.58f, 1.0f);
+    case model::TokenClass::kPunctuation:
+      return ImVec4(1.0f, 0.76f, 0.36f, 1.0f);
+    case model::TokenClass::kUnknown:
+      return ImVec4(0.98f, 0.44f, 0.44f, 1.0f);
+  }
+  return ImVec4(0.98f, 0.44f, 0.44f, 1.0f);
+}
+
+int Argmax(const std::vector<float>& values) {
+  if (values.empty()) {
+    return 0;
+  }
+  int best = 0;
+  float best_value = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < static_cast<int>(values.size()); ++i) {
+    if (std::isfinite(values[i]) && values[i] > best_value) {
+      best_value = values[i];
+      best = i;
+    }
+  }
+  return best;
+}
+
 }  // namespace
 
 ExplainerApp::ExplainerApp()
@@ -27,12 +60,18 @@ ExplainerApp::ExplainerApp()
       rng_(init_.seed) {
   const std::string default_prompt = "Explain how attention moves information between tokens.";
   std::snprintf(prompt_buffer_.data(), prompt_buffer_.size(), "%s", default_prompt.c_str());
+  std::snprintf(tokenizer_editor_buffer_.data(), tokenizer_editor_buffer_.size(), "%s", default_prompt.c_str());
 
   strategy_params_.temperature = 1.0f;
   strategy_params_.top_k = 5;
   strategy_params_.top_p = 0.9f;
   strategy_params_.beam_width = 3;
   strategy_params_.branch_factor = 4;
+  strategy_params_.max_depth = 24;
+  strategy_params_.max_nodes = 1600;
+
+  tokenizer_.SetOptions(tokenizer_options_);
+  head_gates_.assign(transformer_.config().n_heads, 1.0f);
 
   RefreshTraceAndTree();
 }
@@ -79,6 +118,7 @@ void ExplainerApp::Run() {
 }
 
 void ExplainerApp::RefreshTraceAndTree() {
+  tokenizer_.SetOptions(tokenizer_options_);
   std::string prompt = prompt_buffer_.data();
   if (prompt.empty()) {
     prompt = "<empty>";
@@ -89,9 +129,17 @@ void ExplainerApp::RefreshTraceAndTree() {
 
   selected_layer_ = std::clamp(selected_layer_, 0, transformer_.config().n_layers - 1);
   selected_head_ = std::clamp(selected_head_, 0, transformer_.config().n_heads - 1);
+  if (static_cast<int>(head_gates_.size()) != transformer_.config().n_heads) {
+    head_gates_.assign(transformer_.config().n_heads, 1.0f);
+  }
+  RebuildPromptTokenViews(prompt);
+  if (static_cast<int>(token_x_offsets_.size()) != static_cast<int>(token_views_.size())) {
+    token_x_offsets_.assign(token_views_.size(), 0.0f);
+  }
 
   decode_tree_.Reset(trace_.token_ids);
   selected_tree_node_ = decode_tree_.root_id();
+  hovered_tree_node_ = -1;
   tree_renderer_.ResetCamera();
 
   const int stage_count = static_cast<int>(BuildStages().size());
@@ -132,28 +180,86 @@ std::string ExplainerApp::StageTitle(const Stage& stage) const {
 std::string ExplainerApp::StageCaption(const Stage& stage) const {
   switch (stage.kind) {
     case StageKind::kTokenize:
-      return "The prompt is split into tokens (word and punctuation pieces), then mapped to IDs.";
+      return "Student view: the tokenizer scans the prompt left-to-right, records token spans, and assigns each piece a class "
+             "(special/word/number/punctuation/unknown) before converting to IDs.";
     case StageKind::kEmbed:
-      return "Token embeddings and positional embeddings are added to create the initial residual stream.";
+      return "Each token receives TWO vectors: token meaning + position index. These vectors are added to form the first residual "
+             "stream state. Compare their separate norms to see which signal dominates.";
     case StageKind::kAttention:
-      return "Each token computes Q/K/V, applies causal masking, and mixes earlier token information through attention.";
+      return "For every token, the model computes query/key/value vectors. Causal masking blocks the future; attention weights decide "
+             "which earlier tokens contribute to the next representation.";
     case StageKind::kMlp:
-      return "A position-wise MLP transforms each token representation, then adds back through the residual connection.";
+      return "The MLP is a per-token nonlinear transform that enriches features (no token mixing here), then adds back through residual.";
     case StageKind::kLogits:
-      return "The final hidden state projects to vocabulary logits, then softmax gives next-token probabilities.";
+      return "The final hidden vector projects to logits over vocabulary. Stable softmax turns logits into next-token probabilities.";
     case StageKind::kDecode:
-      return "Sampling/beam policies choose what to do with the next-token distribution.";
+      return "Decoding strategy picks candidate tokens from the distribution (greedy/top-k/top-p/top-k+nucleus/beam), tracking scores "
+             "and pruning decisions.";
   }
   return "";
 }
 
-std::vector<std::string> ExplainerApp::TraceTokens() const {
-  std::vector<std::string> tokens;
-  tokens.reserve(trace_.token_ids.size());
-  for (int token_id : trace_.token_ids) {
-    tokens.push_back(tokenizer_.IdToToken(token_id));
+void ExplainerApp::RebuildPromptTokenViews(const std::string& prompt_text) {
+  const std::vector<model::TokenSpan> spans = tokenizer_.TokenizeWithSpans(prompt_text);
+
+  std::vector<viz::AttentionTokenView> full_views;
+  full_views.reserve(prompt_ids_.size());
+
+  size_t span_index = 0;
+  for (int token_id : prompt_ids_) {
+    viz::AttentionTokenView view;
+    view.text = tokenizer_.IdToToken(token_id);
+    view.token_class = tokenizer_.ClassifyTokenId(token_id);
+
+    const bool is_special = (token_id == tokenizer_.bos_id() || token_id == tokenizer_.eos_id() ||
+                             token_id == tokenizer_.pad_id());
+    if (!is_special && span_index < spans.size()) {
+      view.text = spans[span_index].text;
+      view.span_start = spans[span_index].start;
+      view.span_end = spans[span_index].end;
+      view.token_class = (token_id == tokenizer_.unk_id()) ? model::TokenClass::kUnknown : spans[span_index].token_class;
+      ++span_index;
+    }
+    full_views.push_back(view);
   }
-  return tokens;
+
+  token_views_ = full_views;
+  if (token_views_.size() > trace_.token_ids.size()) {
+    const size_t drop = token_views_.size() - trace_.token_ids.size();
+    token_views_.erase(token_views_.begin(), token_views_.begin() + static_cast<std::ptrdiff_t>(drop));
+  } else if (token_views_.size() < trace_.token_ids.size()) {
+    while (token_views_.size() < trace_.token_ids.size()) {
+      viz::AttentionTokenView filler;
+      filler.text = tokenizer_.IdToToken(trace_.token_ids[trace_.token_ids.size() - token_views_.size() - 1]);
+      filler.token_class = tokenizer_.ClassifyTokenText(filler.text);
+      token_views_.insert(token_views_.begin(), filler);
+    }
+  }
+
+  for (size_t i = 0; i < token_views_.size() && i < trace_.token_ids.size(); ++i) {
+    const int id = trace_.token_ids[i];
+    if (id == tokenizer_.unk_id()) {
+      token_views_[i].token_class = model::TokenClass::kUnknown;
+    }
+    if (token_views_[i].text.empty()) {
+      token_views_[i].text = tokenizer_.IdToToken(id);
+    }
+  }
+}
+
+std::vector<viz::AttentionTokenView> ExplainerApp::TraceTokens() const {
+  if (!token_views_.empty()) {
+    return token_views_;
+  }
+  std::vector<viz::AttentionTokenView> fallback;
+  fallback.reserve(trace_.token_ids.size());
+  for (int token_id : trace_.token_ids) {
+    viz::AttentionTokenView view;
+    view.text = tokenizer_.IdToToken(token_id);
+    view.token_class = tokenizer_.ClassifyTokenId(token_id);
+    fallback.push_back(view);
+  }
+  return fallback;
 }
 
 model::Matrix ExplainerApp::CurrentAttentionMatrix() const {
@@ -166,27 +272,116 @@ model::Matrix ExplainerApp::CurrentAttentionMatrix() const {
     return {};
   }
 
-  if (!aggregate_heads_) {
-    const int head = std::clamp(selected_head_, 0, static_cast<int>(layer_trace.attention_weights.size()) - 1);
-    return layer_trace.attention_weights[head];
+  const int token_count = static_cast<int>(trace_.token_ids.size());
+  const int n_heads = static_cast<int>(layer_trace.attention_weights.size());
+  std::vector<float> gates(n_heads, 1.0f);
+  for (int h = 0; h < n_heads; ++h) {
+    if (h < static_cast<int>(head_gates_.size()) && std::isfinite(head_gates_[h])) {
+      gates[h] = std::clamp(head_gates_[h], 0.0f, 3.0f);
+    }
   }
 
-  const int token_count = static_cast<int>(trace_.token_ids.size());
-  model::Matrix aggregated(token_count, std::vector<float>(token_count, 0.0f));
-  for (const model::Matrix& head : layer_trace.attention_weights) {
+  model::Matrix matrix(token_count, std::vector<float>(token_count, 0.0f));
+  if (!aggregate_heads_) {
+    const int head = std::clamp(selected_head_, 0, static_cast<int>(layer_trace.attention_weights.size()) - 1);
+    const float gate = gates[head];
     for (int i = 0; i < token_count; ++i) {
       for (int j = 0; j < token_count; ++j) {
-        aggregated[i][j] += head[i][j];
+        matrix[i][j] = layer_trace.attention_weights[head][i][j] * gate;
+      }
+    }
+    return ApplyAttentionPlayground(matrix);
+  }
+
+  float gate_sum = 0.0f;
+  for (float gate : gates) {
+    gate_sum += gate;
+  }
+  if (gate_sum <= 1.0e-6f) {
+    gate_sum = static_cast<float>(n_heads);
+    std::fill(gates.begin(), gates.end(), 1.0f);
+  }
+
+  for (int h = 0; h < n_heads; ++h) {
+    const model::Matrix& head_matrix = layer_trace.attention_weights[h];
+    const float gate = gates[h];
+    for (int i = 0; i < token_count; ++i) {
+      for (int j = 0; j < token_count; ++j) {
+        matrix[i][j] += head_matrix[i][j] * gate;
       }
     }
   }
-  const float inv_heads = 1.0f / static_cast<float>(layer_trace.attention_weights.size());
-  for (auto& row : aggregated) {
-    for (float& value : row) {
-      value *= inv_heads;
+
+  for (int i = 0; i < token_count; ++i) {
+    for (int j = 0; j < token_count; ++j) {
+      matrix[i][j] /= gate_sum;
     }
   }
-  return aggregated;
+  return ApplyAttentionPlayground(matrix);
+}
+
+model::Matrix ExplainerApp::ApplyAttentionPlayground(model::Matrix matrix) const {
+  if (matrix.empty()) {
+    return matrix;
+  }
+
+  const int token_count = static_cast<int>(matrix.size());
+  const int window = std::max(0, attention_window_mask_);
+  const float distance_bias = std::clamp(attention_distance_bias_, -2.5f, 2.5f);
+
+  for (int i = 0; i < token_count; ++i) {
+    if (i >= static_cast<int>(matrix.size())) {
+      break;
+    }
+    const int row_size = static_cast<int>(matrix[i].size());
+    int fallback = std::clamp(i, 0, std::max(0, row_size - 1));
+    if (row_size > 0) {
+      fallback = std::clamp(Argmax(matrix[i]), 0, row_size - 1);
+    }
+
+    float sum = 0.0f;
+    for (int j = 0; j < row_size; ++j) {
+      float value = matrix[i][j];
+      if (!std::isfinite(value) || value < 0.0f) {
+        value = 0.0f;
+      }
+
+      if (j > i) {
+        value = 0.0f;
+      }
+      if (window > 0 && (i - j) > window) {
+        value = 0.0f;
+      }
+      if (value > 0.0f && std::abs(distance_bias) > 1.0e-5f) {
+        const float distance = static_cast<float>(i - j);
+        const float factor = std::exp(-distance_bias * distance);
+        if (std::isfinite(factor) && factor > 0.0f) {
+          value *= factor;
+        }
+      }
+
+      matrix[i][j] = value;
+      sum += value;
+    }
+
+    if (!std::isfinite(sum) || sum <= 1.0e-12f) {
+      std::fill(matrix[i].begin(), matrix[i].end(), 0.0f);
+      if (!matrix[i].empty()) {
+        matrix[i][fallback] = 1.0f;
+      }
+      continue;
+    }
+
+    for (float& value : matrix[i]) {
+      value /= sum;
+      if (!std::isfinite(value)) {
+        std::fill(matrix[i].begin(), matrix[i].end(), 0.0f);
+        matrix[i][fallback] = 1.0f;
+        break;
+      }
+    }
+  }
+  return matrix;
 }
 
 std::vector<float> ExplainerApp::ResidualNormSnapshot() const {
@@ -227,7 +422,11 @@ std::vector<std::pair<int, float>> ExplainerApp::TopNDistribution(int n) const {
   std::vector<std::pair<int, float>> pairs;
   pairs.reserve(trace_.probs.size());
   for (int i = 0; i < static_cast<int>(trace_.probs.size()); ++i) {
-    pairs.push_back({i, trace_.probs[i]});
+    float safe = trace_.probs[i];
+    if (!std::isfinite(safe) || safe < 0.0f) {
+      safe = 0.0f;
+    }
+    pairs.push_back({i, safe});
   }
   std::partial_sort(pairs.begin(),
                     pairs.begin() + std::min(n, static_cast<int>(pairs.size())),
@@ -241,16 +440,21 @@ std::vector<std::pair<int, float>> ExplainerApp::TopNDistribution(int n) const {
 
 void ExplainerApp::DrawVisuals(const Rectangle& canvas, float dt) {
   if (current_tab_ == Tab::kDecodingTree) {
+    const viz::TreeRenderOptions tree_options{show_tree_layout_debug_, show_tree_coordinates_};
     const viz::TreeRenderResult result =
-        tree_renderer_.Draw(canvas, decode_tree_, tokenizer_, selected_tree_node_, dt);
+        tree_renderer_.Draw(canvas, decode_tree_, tokenizer_, selected_tree_node_, dt, tree_options);
     if (result.clicked_node >= 0) {
       selected_tree_node_ = result.clicked_node;
     }
+    hovered_tree_node_ = result.hovered_node;
     return;
   }
 
   model::Matrix attention = CurrentAttentionMatrix();
-  const std::vector<std::string> tokens = TraceTokens();
+  const std::vector<viz::AttentionTokenView> tokens = TraceTokens();
+  if (static_cast<int>(token_x_offsets_.size()) != static_cast<int>(tokens.size())) {
+    token_x_offsets_.assign(tokens.size(), 0.0f);
+  }
   const std::vector<Stage> stages = BuildStages();
   const Stage stage = stages[std::clamp(walkthrough_stage_idx_, 0, static_cast<int>(stages.size()) - 1)];
 
@@ -266,8 +470,20 @@ void ExplainerApp::DrawVisuals(const Rectangle& canvas, float dt) {
     }
   }
 
+  const bool show_embedding_split =
+      show_embedding_split_toggle_ || (current_tab_ == Tab::kWalkthrough && stage.kind == StageKind::kEmbed);
+  const viz::AttentionRenderConfig render_cfg{
+      show_heatmap_,
+      show_token_spans_,
+      enable_token_drag_,
+      show_embedding_split,
+  };
+  const viz::EmbeddingLinkData embedding_data{
+      &trace_.token_embedding_norms,
+      &trace_.positional_embedding_norms,
+  };
   const viz::AttentionRenderResult result =
-      attention_renderer_.Draw(canvas, tokens, attention, selected_token_, show_heatmap_);
+      attention_renderer_.Draw(canvas, tokens, attention, selected_token_, &token_x_offsets_, render_cfg, embedding_data);
   hovered_token_ = result.hovered_token;
   if (result.clicked_token >= 0) {
     selected_token_ = result.clicked_token;
@@ -280,6 +496,7 @@ void ExplainerApp::DrawUi(const Rectangle& canvas) {
 }
 
 void ExplainerApp::DrawControlsPanel(const Rectangle& canvas) {
+  (void)canvas;
   ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(345.0f, static_cast<float>(GetScreenHeight()) - 20.0f), ImGuiCond_Always);
   ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
@@ -299,6 +516,10 @@ void ExplainerApp::DrawControlsPanel(const Rectangle& canvas) {
     decode_tree_.Reset(trace_.token_ids);
     selected_tree_node_ = decode_tree_.root_id();
     tree_renderer_.ResetCamera();
+  }
+  if (ImGui::Button("Reset token layout")) {
+    token_x_offsets_.assign(token_views_.size(), 0.0f);
+    attention_renderer_.ResetDragState();
   }
 
   ImGui::Separator();
@@ -339,6 +560,8 @@ void ExplainerApp::DrawControlsPanel(const Rectangle& canvas) {
         ImGui::SliderInt("Head", &selected_head_, 0, transformer_.config().n_heads - 1);
       }
       ImGui::Checkbox("Show heatmap", &show_heatmap_);
+      ImGui::Checkbox("Show token spans", &show_token_spans_);
+      ImGui::Checkbox("Enable token drag", &enable_token_drag_);
 
       ImGui::EndTabItem();
     }
@@ -351,9 +574,27 @@ void ExplainerApp::DrawControlsPanel(const Rectangle& canvas) {
         ImGui::SliderInt("Head", &selected_head_, 0, transformer_.config().n_heads - 1);
       }
       ImGui::Checkbox("Show heatmap", &show_heatmap_);
+      ImGui::Checkbox("Show token spans", &show_token_spans_);
+      ImGui::Checkbox("Enable token drag", &enable_token_drag_);
+      ImGui::Checkbox("Always show embedding split links", &show_embedding_split_toggle_);
+      ImGui::Separator();
+      ImGui::Text("Attention playground");
+      ImGui::SliderInt("Window mask (0=off)", &attention_window_mask_, 0, 32);
+      ImGui::SliderFloat("Distance bias", &attention_distance_bias_, -1.5f, 1.5f, "%.2f");
+      ImGui::TextWrapped("Positive distance bias emphasizes nearby context. Negative values allow farther context to stand out.");
+
+      if (ImGui::CollapsingHeader("Head gating", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (static_cast<int>(head_gates_.size()) != transformer_.config().n_heads) {
+          head_gates_.assign(transformer_.config().n_heads, 1.0f);
+        }
+        for (int head = 0; head < transformer_.config().n_heads; ++head) {
+          std::string label = "Head " + std::to_string(head) + " gate";
+          ImGui::SliderFloat(label.c_str(), &head_gates_[head], 0.0f, 2.0f, "%.2f");
+        }
+      }
       ImGui::Separator();
       ImGui::TextWrapped("Hover a token node to highlight incoming/outgoing attention edges.");
-      ImGui::TextWrapped("Head lens: change the active head to see different attention patterns.");
+      ImGui::TextWrapped("Head lens: gate heads to compare how each head contributes.");
       ImGui::EndTabItem();
     }
 
@@ -361,19 +602,27 @@ void ExplainerApp::DrawControlsPanel(const Rectangle& canvas) {
       current_tab_ = Tab::kDecodingTree;
 
       int strategy_idx = static_cast<int>(decode_strategy_);
-      ImGui::Combo("Strategy", &strategy_idx, "Greedy\0Top-k\0Top-p (nucleus)\0Beam search\0");
+      ImGui::Combo("Strategy", &strategy_idx, "Greedy\0Top-k\0Top-p (nucleus)\0Top-k + top-p\0Beam search\0");
       decode_strategy_ = static_cast<decode::DecodingStrategy>(strategy_idx);
 
       ImGui::SliderFloat("Temperature", &strategy_params_.temperature, 0.1f, 2.0f, "%.2f");
-      if (decode_strategy_ == decode::DecodingStrategy::kTopK) {
+      if (decode_strategy_ == decode::DecodingStrategy::kTopK ||
+          decode_strategy_ == decode::DecodingStrategy::kTopKThenTopP) {
         ImGui::SliderInt("Top-k", &strategy_params_.top_k, 1, 20);
       }
-      if (decode_strategy_ == decode::DecodingStrategy::kTopP) {
+      if (decode_strategy_ == decode::DecodingStrategy::kTopP ||
+          decode_strategy_ == decode::DecodingStrategy::kTopKThenTopP) {
         ImGui::SliderFloat("Top-p", &strategy_params_.top_p, 0.05f, 1.0f, "%.2f");
       }
       if (decode_strategy_ == decode::DecodingStrategy::kBeamSearch) {
         ImGui::SliderInt("Beam width", &strategy_params_.beam_width, 1, 8);
         ImGui::SliderInt("Branch factor", &strategy_params_.branch_factor, 1, 12);
+      }
+      ImGui::SliderInt("Max depth", &strategy_params_.max_depth, 2, 96);
+      ImGui::SliderInt("Max nodes", &strategy_params_.max_nodes, 32, 6000);
+      ImGui::Checkbox("Layout debug overlay", &show_tree_layout_debug_);
+      if (show_tree_layout_debug_) {
+        ImGui::Checkbox("Show node coordinates", &show_tree_coordinates_);
       }
 
       if (ImGui::Button("Expand Selected")) {
@@ -421,6 +670,46 @@ void ExplainerApp::DrawControlsPanel(const Rectangle& canvas) {
     ImGui::EndTabBar();
   }
 
+  ImGui::Separator();
+  if (ImGui::CollapsingHeader("Tokenizer editor", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::TextWrapped("Edit tokenization rules and inspect live token spans/classes before encoding.");
+
+    bool options_changed = false;
+    options_changed |= ImGui::Checkbox("Lowercase word tokens", &tokenizer_options_.lowercase_words);
+    options_changed |= ImGui::Checkbox("Split punctuation", &tokenizer_options_.split_punctuation);
+    options_changed |= ImGui::Checkbox("Allow apostrophe in words", &tokenizer_options_.apostrophe_in_word);
+    options_changed |= ImGui::Checkbox("Allow underscore in words", &tokenizer_options_.underscore_in_word);
+    if (options_changed) {
+      tokenizer_.SetOptions(tokenizer_options_);
+    }
+
+    ImGui::InputTextMultiline("##tokenizer_editor",
+                              tokenizer_editor_buffer_.data(),
+                              tokenizer_editor_buffer_.size(),
+                              ImVec2(-1.0f, 88.0f));
+
+    if (ImGui::Button("Apply tokenizer settings to prompt")) {
+      std::snprintf(prompt_buffer_.data(), prompt_buffer_.size(), "%s", tokenizer_editor_buffer_.data());
+      RefreshTraceAndTree();
+    }
+
+    const std::vector<model::TokenSpan> preview = tokenizer_.TokenizeWithSpans(tokenizer_editor_buffer_.data());
+    ImGui::Text("Live preview (%d tokens)", static_cast<int>(preview.size()));
+    ImGui::BeginChild("token_preview_child", ImVec2(0.0f, 135.0f), true);
+    for (size_t i = 0; i < preview.size(); ++i) {
+      const int token_id = tokenizer_.TokenToId(preview[i].text);
+      const model::TokenClass cls =
+          (token_id == tokenizer_.unk_id()) ? model::TokenClass::kUnknown : preview[i].token_class;
+      ImGui::PushStyleColor(ImGuiCol_Text, TokenClassImColor(cls));
+      std::ostringstream oss;
+      oss << "#" << i << "  \"" << preview[i].text << "\"  span[" << preview[i].start << "," << preview[i].end
+          << ")  class=" << model::Tokenizer::TokenClassName(cls) << "  id=" << token_id;
+      ImGui::TextUnformatted(oss.str().c_str());
+      ImGui::PopStyleColor();
+    }
+    ImGui::EndChild();
+  }
+
   ImGui::End();
 }
 
@@ -447,8 +736,17 @@ void ExplainerApp::DrawDetailsPanel(const Rectangle& canvas) {
       ImGui::Text("Depth: %d", selected->depth);
       ImGui::Text("Cumulative logprob: %s", ToShortFloat(selected->cumulative_logprob, 4).c_str());
       ImGui::Text("Edge prob: %s", ToShortFloat(selected->edge_prob, 4).c_str());
+      ImGui::Text("Position: (%.1f, %.1f) -> target (%.1f, %.1f)",
+                  selected->x,
+                  selected->y,
+                  selected->target_x,
+                  selected->target_y);
       ImGui::TextWrapped("Sequence: %s", tokenizer_.Decode(selected->token_ids, true).c_str());
     }
+    if (hovered_tree_node_ >= 0) {
+      ImGui::Text("Hovered node id: %d", hovered_tree_node_);
+    }
+    ImGui::Text("Tree nodes: %d", decode_tree_.node_count());
 
     ImGui::Separator();
     ImGui::Text("Breadcrumbs");
@@ -459,9 +757,11 @@ void ExplainerApp::DrawDetailsPanel(const Rectangle& canvas) {
         continue;
       }
       std::string label = (node->parent_id < 0) ? "ROOT" : tokenizer_.IdToToken(node->edge_token_id);
+      ImGui::PushID(static_cast<int>(i));
       if (ImGui::SmallButton(label.c_str())) {
         selected_tree_node_ = node->id;
       }
+      ImGui::PopID();
       if (i + 1 < breadcrumb.size()) {
         ImGui::SameLine();
         ImGui::TextUnformatted(">");
@@ -490,16 +790,54 @@ void ExplainerApp::DrawDetailsPanel(const Rectangle& canvas) {
     ImGui::TextWrapped("%s", StageCaption(stage).c_str());
     ImGui::Separator();
 
-    ImGui::Text("Tokens");
-    const std::vector<std::string> tokens = TraceTokens();
-    for (size_t i = 0; i < tokens.size(); ++i) {
-      ImGui::Text("%2d: %s", static_cast<int>(i), tokens[i].c_str());
-      if (i < 14) {
-        ImGui::SameLine(170.0f);
+    ImGui::Text("Tokens (with class + span)");
+    const std::vector<viz::AttentionTokenView> tokens = TraceTokens();
+    if (ImGui::BeginTable("token_table", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                          ImVec2(-1.0f, 130.0f))) {
+      ImGui::TableSetupColumn("idx");
+      ImGui::TableSetupColumn("token");
+      ImGui::TableSetupColumn("class");
+      ImGui::TableSetupColumn("span");
+      ImGui::TableSetupColumn("id");
+      ImGui::TableHeadersRow();
+      for (size_t i = 0; i < tokens.size(); ++i) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::Text("%d", static_cast<int>(i));
+        ImGui::TableSetColumnIndex(1);
+        ImGui::TextUnformatted(tokens[i].text.c_str());
+        ImGui::TableSetColumnIndex(2);
+        ImGui::TextColored(TokenClassImColor(tokens[i].token_class), "%s",
+                           model::Tokenizer::TokenClassName(tokens[i].token_class));
+        ImGui::TableSetColumnIndex(3);
+        if (tokens[i].span_start >= 0) {
+          ImGui::Text("[%d,%d)", tokens[i].span_start, tokens[i].span_end);
+        } else {
+          ImGui::TextUnformatted("-");
+        }
+        ImGui::TableSetColumnIndex(4);
+        if (i < trace_.token_ids.size()) {
+          ImGui::Text("%d", trace_.token_ids[i]);
+        } else {
+          ImGui::TextUnformatted("-");
+        }
       }
-      if ((i + 1) % 2 == 0) {
-        continue;
-      }
+      ImGui::EndTable();
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Embedding components (token vs position norms)");
+    const int norm_count =
+        std::min<int>(std::min<int>(static_cast<int>(trace_.token_embedding_norms.size()), static_cast<int>(tokens.size())), 16);
+    for (int i = 0; i < norm_count; ++i) {
+      const std::string label = std::to_string(i) + " " + tokens[i].text;
+      const float token_norm = trace_.token_embedding_norms[i];
+      const float pos_norm = trace_.positional_embedding_norms[i];
+      const float total = std::max(1.0e-5f, token_norm + pos_norm);
+      const float token_share = token_norm / total;
+      ImGui::Text("%s", label.c_str());
+      ImGui::ProgressBar(token_share, ImVec2(-1.0f, 0.0f), ("token " + ToShortFloat(token_norm, 3)).c_str());
+      ImGui::ProgressBar(1.0f - token_share, ImVec2(-1.0f, 0.0f), ("pos " + ToShortFloat(pos_norm, 3)).c_str());
     }
 
     ImGui::Separator();
@@ -509,7 +847,7 @@ void ExplainerApp::DrawDetailsPanel(const Rectangle& canvas) {
     const int show_count = std::min<int>(static_cast<int>(norms.size()), 16);
     for (int i = 0; i < show_count; ++i) {
       const float scaled = norms[i] / max_norm;
-      std::string label = std::to_string(i) + " " + tokens[i];
+      std::string label = std::to_string(i) + " " + tokens[i].text;
       ImGui::ProgressBar(scaled, ImVec2(-1.0f, 0.0f), label.c_str());
     }
 

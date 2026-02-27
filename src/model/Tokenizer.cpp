@@ -17,13 +17,50 @@ std::string Tokenizer::ToLower(std::string text) {
   return text;
 }
 
-bool Tokenizer::IsWordChar(char c) {
-  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '\'' || c == '_';
+bool Tokenizer::IsPunctuationToken(const std::string& token) {
+  if (token.size() != 1) {
+    return false;
+  }
+  return std::ispunct(static_cast<unsigned char>(token[0])) != 0;
 }
 
-bool Tokenizer::IsPunctuationToken(const std::string& token) {
-  static const std::string punct = ".,!?;:)]}\"'";
-  return token.size() == 1 && punct.find(token[0]) != std::string::npos;
+bool Tokenizer::IsWordChar(char c, const TokenizerOptions& options) {
+  const bool alnum = std::isalnum(static_cast<unsigned char>(c)) != 0;
+  if (alnum) {
+    return true;
+  }
+  if (options.apostrophe_in_word && c == '\'') {
+    return true;
+  }
+  if (options.underscore_in_word && c == '_') {
+    return true;
+  }
+  return false;
+}
+
+bool Tokenizer::IsNumberToken(const std::string& token) {
+  if (token.empty()) {
+    return false;
+  }
+  bool seen_digit = false;
+  bool seen_decimal = false;
+  size_t index = 0;
+  if (token[0] == '+' || token[0] == '-') {
+    index = 1;
+  }
+  for (; index < token.size(); ++index) {
+    const char c = token[index];
+    if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
+      seen_digit = true;
+      continue;
+    }
+    if (c == '.' && !seen_decimal) {
+      seen_decimal = true;
+      continue;
+    }
+    return false;
+  }
+  return seen_digit;
 }
 
 int Tokenizer::AddToken(const std::string& token) {
@@ -83,27 +120,122 @@ void Tokenizer::BuildBaseVocab(int target_vocab_size) {
 
 std::vector<std::string> Tokenizer::Tokenize(const std::string& text) const {
   std::vector<std::string> tokens;
-  std::string current;
+  const std::vector<TokenSpan> spans = TokenizeWithSpans(text);
+  tokens.reserve(spans.size());
+  for (const TokenSpan& span : spans) {
+    tokens.push_back(span.text);
+  }
+  return tokens;
+}
 
-  for (char raw : text) {
-    const char c = static_cast<char>(raw);
-    if (IsWordChar(c)) {
+std::vector<TokenSpan> Tokenizer::TokenizeWithSpans(const std::string& text) const {
+  std::vector<TokenSpan> tokens;
+  std::string current;
+  int current_start = -1;
+
+  auto push_current = [&]() {
+    if (current.empty()) {
+      return;
+    }
+    TokenSpan span;
+    span.text = current;
+    span.start = current_start;
+    span.end = current_start + static_cast<int>(current.size());
+    if (options_.lowercase_words && ClassifyTokenText(current) == TokenClass::kWord) {
+      span.text = ToLower(span.text);
+    }
+    span.token_class = ClassifyTokenText(span.text);
+    tokens.push_back(span);
+    current.clear();
+    current_start = -1;
+  };
+
+  for (int i = 0; i < static_cast<int>(text.size()); ++i) {
+    const char c = text[i];
+
+    if (IsWordChar(c, options_)) {
+      if (current.empty()) {
+        current_start = i;
+      }
       current.push_back(c);
       continue;
     }
-    if (!current.empty()) {
-      tokens.push_back(ToLower(current));
-      current.clear();
+
+    if (!options_.split_punctuation && std::isspace(static_cast<unsigned char>(c)) == 0) {
+      if (current.empty()) {
+        current_start = i;
+      }
+      current.push_back(c);
+      continue;
     }
-    if (!std::isspace(static_cast<unsigned char>(c))) {
-      tokens.emplace_back(1, c);
+
+    push_current();
+    if (std::isspace(static_cast<unsigned char>(c)) == 0) {
+      TokenSpan span;
+      span.text = std::string(1, c);
+      span.start = i;
+      span.end = i + 1;
+      span.token_class = ClassifyTokenText(span.text);
+      tokens.push_back(span);
     }
   }
 
-  if (!current.empty()) {
-    tokens.push_back(ToLower(current));
-  }
+  push_current();
   return tokens;
+}
+
+void Tokenizer::SetOptions(const TokenizerOptions& options) {
+  options_ = options;
+}
+
+TokenClass Tokenizer::ClassifyTokenText(const std::string& token) const {
+  if (token.empty()) {
+    return TokenClass::kUnknown;
+  }
+  const bool is_special = token.size() >= 2 && token.front() == '<' && token.back() == '>';
+  if (is_special) {
+    return TokenClass::kSpecial;
+  }
+  if (IsNumberToken(token)) {
+    return TokenClass::kNumber;
+  }
+  if (IsPunctuationToken(token)) {
+    return TokenClass::kPunctuation;
+  }
+  bool all_word = true;
+  for (char c : token) {
+    if (!IsWordChar(c, options_)) {
+      all_word = false;
+      break;
+    }
+  }
+  if (all_word) {
+    return TokenClass::kWord;
+  }
+  return TokenClass::kUnknown;
+}
+
+TokenClass Tokenizer::ClassifyTokenId(int id) const {
+  if (id == unk_id_) {
+    return TokenClass::kUnknown;
+  }
+  return ClassifyTokenText(IdToToken(id));
+}
+
+const char* Tokenizer::TokenClassName(TokenClass token_class) {
+  switch (token_class) {
+    case TokenClass::kSpecial:
+      return "special";
+    case TokenClass::kWord:
+      return "word";
+    case TokenClass::kNumber:
+      return "number";
+    case TokenClass::kPunctuation:
+      return "punctuation";
+    case TokenClass::kUnknown:
+      return "unknown";
+  }
+  return "unknown";
 }
 
 std::vector<int> Tokenizer::Encode(const std::string& text, bool add_bos, bool add_eos) {
@@ -112,10 +244,10 @@ std::vector<int> Tokenizer::Encode(const std::string& text, bool add_bos, bool a
     ids.push_back(bos_id_);
   }
 
-  const std::vector<std::string> tokens = Tokenize(text);
-  ids.reserve(ids.size() + tokens.size() + (add_eos ? 1 : 0));
-  for (const std::string& token : tokens) {
-    ids.push_back(LookupOrAdd(token));
+  const std::vector<TokenSpan> spans = TokenizeWithSpans(text);
+  ids.reserve(ids.size() + spans.size() + (add_eos ? 1 : 0));
+  for (const TokenSpan& span : spans) {
+    ids.push_back(LookupOrAdd(span.text));
   }
 
   if (add_eos) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace explainer::decode {
@@ -56,22 +57,79 @@ DecodeNode* DecodeTree::GetNodeMutable(int node_id) {
   return &nodes_[it->second];
 }
 
-std::vector<DecodeTree::TokenProb> DecodeTree::TopK(const std::vector<float>& probs, int k) {
-  if (probs.empty() || k <= 0) {
+void DecodeTree::ApplyLimitsFromParams(const StrategyParams& params) {
+  max_depth_ = std::clamp(params.max_depth, 1, 1024);
+  max_nodes_ = std::clamp(params.max_nodes, 8, 50000);
+}
+
+int DecodeTree::Argmax(const std::vector<float>& probs) {
+  if (probs.empty()) {
+    return 0;
+  }
+  int best = 0;
+  float best_value = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < static_cast<int>(probs.size()); ++i) {
+    if (std::isfinite(probs[i]) && probs[i] > best_value) {
+      best_value = probs[i];
+      best = i;
+    }
+  }
+  return best;
+}
+
+std::vector<float> DecodeTree::SanitizeProbs(const std::vector<float>& probs) {
+  if (probs.empty()) {
     return {};
   }
-  k = std::min(k, static_cast<int>(probs.size()));
+  std::vector<float> out(probs.size(), 0.0f);
+  float sum = 0.0f;
+  for (size_t i = 0; i < probs.size(); ++i) {
+    const float v = probs[i];
+    if (std::isfinite(v) && v > 0.0f) {
+      out[i] = v;
+      sum += v;
+    }
+  }
 
-  std::vector<int> ids(probs.size(), 0);
+  const int fallback = Argmax(probs);
+  if (!std::isfinite(sum) || sum <= 0.0f) {
+    std::fill(out.begin(), out.end(), 0.0f);
+    out[std::clamp(fallback, 0, static_cast<int>(out.size()) - 1)] = 1.0f;
+    return out;
+  }
+
+  for (float& v : out) {
+    v /= sum;
+    if (!std::isfinite(v)) {
+      std::fill(out.begin(), out.end(), 0.0f);
+      out[std::clamp(fallback, 0, static_cast<int>(out.size()) - 1)] = 1.0f;
+      return out;
+    }
+  }
+  return out;
+}
+
+std::vector<DecodeTree::TokenProb> DecodeTree::TopK(const std::vector<float>& probs, int k) {
+  if (probs.empty()) {
+    return {};
+  }
+  const std::vector<float> safe = SanitizeProbs(probs);
+  k = std::clamp(k, 1, static_cast<int>(safe.size()));
+
+  std::vector<int> ids(safe.size(), 0);
   std::iota(ids.begin(), ids.end(), 0);
   std::partial_sort(ids.begin(), ids.begin() + k, ids.end(), [&](int a, int b) {
-    return probs[a] > probs[b];
+    return safe[a] > safe[b];
   });
 
   std::vector<TokenProb> out;
   out.reserve(k);
   for (int i = 0; i < k; ++i) {
-    out.push_back(TokenProb{ids[i], probs[ids[i]]});
+    out.push_back(TokenProb{ids[i], safe[ids[i]]});
+  }
+  if (out.empty()) {
+    const int fallback = Argmax(safe);
+    out.push_back(TokenProb{fallback, safe[fallback]});
   }
   return out;
 }
@@ -81,26 +139,55 @@ std::vector<DecodeTree::TokenProb> DecodeTree::TopP(const std::vector<float>& pr
     return {};
   }
 
-  p = std::clamp(p, 0.01f, 1.0f);
+  const std::vector<float> safe = SanitizeProbs(probs);
+  p = std::clamp(p, 0.05f, 1.0f);
 
-  std::vector<int> ids(probs.size(), 0);
+  std::vector<int> ids(safe.size(), 0);
   std::iota(ids.begin(), ids.end(), 0);
   std::sort(ids.begin(), ids.end(), [&](int a, int b) {
-    return probs[a] > probs[b];
+    return safe[a] > safe[b];
   });
 
   std::vector<TokenProb> out;
   float cumulative = 0.0f;
   for (int token_id : ids) {
-    out.push_back(TokenProb{token_id, probs[token_id]});
-    cumulative += probs[token_id];
+    out.push_back(TokenProb{token_id, safe[token_id]});
+    cumulative += safe[token_id];
     if (cumulative >= p) {
       break;
     }
   }
 
   if (out.empty()) {
-    out.push_back(TokenProb{ids.front(), probs[ids.front()]});
+    const int fallback = Argmax(safe);
+    out.push_back(TokenProb{fallback, safe[fallback]});
+  }
+  return out;
+}
+
+std::vector<DecodeTree::TokenProb> DecodeTree::TopKThenTopP(const std::vector<float>& probs, int k, float p) {
+  const std::vector<TokenProb> top_k = TopK(probs, k);
+  if (top_k.empty()) {
+    return {};
+  }
+
+  p = std::clamp(p, 0.05f, 1.0f);
+  std::vector<TokenProb> sorted = top_k;
+  std::sort(sorted.begin(), sorted.end(), [](const TokenProb& a, const TokenProb& b) {
+    return a.prob > b.prob;
+  });
+
+  std::vector<TokenProb> out;
+  float cumulative = 0.0f;
+  for (const TokenProb& token_prob : sorted) {
+    out.push_back(token_prob);
+    cumulative += std::max(0.0f, token_prob.prob);
+    if (cumulative >= p) {
+      break;
+    }
+  }
+  if (out.empty()) {
+    out.push_back(sorted.front());
   }
   return out;
 }
@@ -116,42 +203,62 @@ int DecodeTree::SampleIndex(const std::vector<TokenProb>& probs, std::mt19937* r
   std::vector<double> weights;
   weights.reserve(probs.size());
   for (const TokenProb& token_prob : probs) {
-    weights.push_back(std::max(0.0f, token_prob.prob));
+    const float safe = (std::isfinite(token_prob.prob) && token_prob.prob > 0.0f) ? token_prob.prob : 0.0f;
+    weights.push_back(static_cast<double>(safe));
+  }
+
+  double total = 0.0;
+  for (double w : weights) {
+    total += w;
+  }
+  if (total <= 0.0 || !std::isfinite(total)) {
+    return 0;
   }
 
   std::discrete_distribution<int> dist(weights.begin(), weights.end());
   return dist(*rng);
 }
 
-int DecodeTree::AppendChild(const DecodeNode& parent,
+int DecodeTree::AppendChild(int parent_id,
                             int token_id,
                             float prob,
                             bool kept,
                             bool pruned,
                             bool sampled) {
+  if (static_cast<int>(nodes_.size()) >= max_nodes_) {
+    return -1;
+  }
+  auto parent_it = id_to_index_.find(parent_id);
+  if (parent_it == id_to_index_.end()) {
+    return -1;
+  }
+  const size_t parent_index = parent_it->second;
+  const DecodeNode parent_snapshot = nodes_[parent_index];
+  if (parent_snapshot.depth >= max_depth_) {
+    return -1;
+  }
+
   DecodeNode child;
   child.id = next_node_id_++;
-  child.parent_id = parent.id;
-  child.depth = parent.depth + 1;
-  child.token_ids = parent.token_ids;
+  child.parent_id = parent_id;
+  child.depth = parent_snapshot.depth + 1;
+  child.token_ids = parent_snapshot.token_ids;
   child.token_ids.push_back(token_id);
   child.edge_token_id = token_id;
-  child.edge_prob = prob;
-  child.cumulative_logprob = parent.cumulative_logprob + std::log(std::max(prob, kLogProbEps));
+  const float safe_prob = (std::isfinite(prob) && prob > 0.0f) ? prob : kLogProbEps;
+  child.edge_prob = safe_prob;
+  child.cumulative_logprob = parent_snapshot.cumulative_logprob + std::log(std::max(safe_prob, kLogProbEps));
   child.kept = kept;
   child.pruned = pruned;
   child.sampled = sampled;
-  child.x = parent.x;
-  child.y = parent.y;
-  child.target_x = parent.target_x;
-  child.target_y = parent.target_y;
+  child.x = parent_snapshot.x;
+  child.y = parent_snapshot.y;
+  child.target_x = parent_snapshot.target_x;
+  child.target_y = parent_snapshot.target_y;
 
   nodes_.push_back(child);
   id_to_index_[child.id] = nodes_.size() - 1;
-  DecodeNode* parent_mutable = GetNodeMutable(parent.id);
-  if (parent_mutable != nullptr) {
-    parent_mutable->children.push_back(child.id);
-  }
+  nodes_[parent_index].children.push_back(child.id);
   return child.id;
 }
 
@@ -160,8 +267,12 @@ std::vector<int> DecodeTree::ExpandNode(int node_id,
                                         const StrategyParams& params,
                                         const model::ToyTransformer& model,
                                         std::mt19937* rng) {
+  ApplyLimitsFromParams(params);
   DecodeNode* parent = GetNodeMutable(node_id);
   if (parent == nullptr || parent->pruned) {
+    return {};
+  }
+  if (parent->depth >= max_depth_ || static_cast<int>(nodes_.size()) >= max_nodes_) {
     return {};
   }
   if (!parent->children.empty()) {
@@ -169,25 +280,43 @@ std::vector<int> DecodeTree::ExpandNode(int node_id,
   }
 
   std::vector<int> created;
-  const std::vector<float> probs = model.PredictNextTokenProbs(parent->token_ids, params.temperature);
+  const std::vector<int> parent_tokens = parent->token_ids;
+  const std::vector<float> raw_probs = model.PredictNextTokenProbs(parent_tokens, params.temperature);
+  const std::vector<float> probs = SanitizeProbs(raw_probs);
+  const int vocab_limit = std::max(1, static_cast<int>(probs.size()));
+  const int fallback = Argmax(probs);
+  const float fallback_prob = probs.empty() ? 1.0f : probs[fallback];
 
   if (strategy == DecodingStrategy::kGreedy) {
-    const auto best = TopK(probs, 1);
+    auto best = TopK(probs, 1);
+    if (best.empty()) {
+      best.push_back(TokenProb{fallback, fallback_prob});
+    }
     if (!best.empty()) {
-      const int child_id = AppendChild(*parent, best.front().token_id, best.front().prob, true, false, true);
-      created.push_back(child_id);
+      const int child_id = AppendChild(node_id, best.front().token_id, best.front().prob, true, false, true);
+      if (child_id >= 0) {
+        created.push_back(child_id);
+      }
     }
     return created;
   }
 
   if (strategy == DecodingStrategy::kTopK) {
-    const int k = std::max(1, params.top_k);
+    const int k = std::clamp(params.top_k, 1, vocab_limit);
     const auto top_k = TopK(probs, k);
     const int sampled_index = SampleIndex(top_k, rng);
     for (size_t i = 0; i < top_k.size(); ++i) {
-      const int child_id =
-          AppendChild(*parent, top_k[i].token_id, top_k[i].prob, true, false, static_cast<int>(i) == sampled_index);
-      created.push_back(child_id);
+      const int child_id = AppendChild(
+          node_id, top_k[i].token_id, top_k[i].prob, true, false, static_cast<int>(i) == sampled_index);
+      if (child_id >= 0) {
+        created.push_back(child_id);
+      }
+    }
+    if (created.empty()) {
+      const int child_id = AppendChild(node_id, fallback, fallback_prob, true, false, true);
+      if (child_id >= 0) {
+        created.push_back(child_id);
+      }
     }
     return created;
   }
@@ -196,24 +325,60 @@ std::vector<int> DecodeTree::ExpandNode(int node_id,
     const auto top_p = TopP(probs, params.top_p);
     const int sampled_index = SampleIndex(top_p, rng);
     for (size_t i = 0; i < top_p.size(); ++i) {
-      const int child_id =
-          AppendChild(*parent, top_p[i].token_id, top_p[i].prob, true, false, static_cast<int>(i) == sampled_index);
-      created.push_back(child_id);
+      const int child_id = AppendChild(
+          node_id, top_p[i].token_id, top_p[i].prob, true, false, static_cast<int>(i) == sampled_index);
+      if (child_id >= 0) {
+        created.push_back(child_id);
+      }
+    }
+    if (created.empty()) {
+      const int child_id = AppendChild(node_id, fallback, fallback_prob, true, false, true);
+      if (child_id >= 0) {
+        created.push_back(child_id);
+      }
     }
     return created;
   }
 
-  const int branch_k = std::max(1, std::max(params.branch_factor, params.beam_width * 2));
+  if (strategy == DecodingStrategy::kTopKThenTopP) {
+    const int k = std::clamp(params.top_k, 1, vocab_limit);
+    const auto candidates = TopKThenTopP(probs, k, params.top_p);
+    const int sampled_index = SampleIndex(candidates, rng);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      const int child_id = AppendChild(
+          node_id, candidates[i].token_id, candidates[i].prob, true, false, static_cast<int>(i) == sampled_index);
+      if (child_id >= 0) {
+        created.push_back(child_id);
+      }
+    }
+    if (created.empty()) {
+      const int child_id = AppendChild(node_id, fallback, fallback_prob, true, false, true);
+      if (child_id >= 0) {
+        created.push_back(child_id);
+      }
+    }
+    return created;
+  }
+
+  const int branch_k = std::clamp(std::max(params.branch_factor, params.beam_width * 2), 1, vocab_limit);
   const auto beam_candidates = TopK(probs, branch_k);
   for (size_t i = 0; i < beam_candidates.size(); ++i) {
     const bool keep = static_cast<int>(i) < std::max(1, params.beam_width);
-    const int child_id = AppendChild(*parent,
+    const int child_id = AppendChild(node_id,
                                      beam_candidates[i].token_id,
                                      beam_candidates[i].prob,
                                      keep,
                                      !keep,
                                      false);
-    created.push_back(child_id);
+    if (child_id >= 0) {
+      created.push_back(child_id);
+    }
+  }
+  if (created.empty()) {
+    const int child_id = AppendChild(node_id, fallback, fallback_prob, true, false, true);
+    if (child_id >= 0) {
+      created.push_back(child_id);
+    }
   }
 
   active_beam_ids_.clear();
@@ -227,6 +392,7 @@ std::vector<int> DecodeTree::ExpandNode(int node_id,
 
 std::vector<int> DecodeTree::StepBeamSearch(const StrategyParams& params,
                                             const model::ToyTransformer& model) {
+  ApplyLimitsFromParams(params);
   std::vector<int> frontier = active_beam_ids_;
   if (frontier.empty()) {
     frontier = {root_id_};
@@ -234,8 +400,11 @@ std::vector<int> DecodeTree::StepBeamSearch(const StrategyParams& params,
 
   std::vector<int> all_new_children;
   for (int node_id : frontier) {
-    DecodeNode* beam = GetNodeMutable(node_id);
+    const DecodeNode* beam = GetNode(node_id);
     if (beam == nullptr || beam->pruned) {
+      continue;
+    }
+    if (beam->depth >= max_depth_ || static_cast<int>(nodes_.size()) >= max_nodes_) {
       continue;
     }
 
@@ -246,13 +415,24 @@ std::vector<int> DecodeTree::StepBeamSearch(const StrategyParams& params,
       continue;
     }
 
-    const std::vector<float> probs = model.PredictNextTokenProbs(beam->token_ids, params.temperature);
-    const int branch_k = std::max(1, std::max(params.branch_factor, params.beam_width * 2));
+    const std::vector<float> probs = SanitizeProbs(model.PredictNextTokenProbs(beam->token_ids, params.temperature));
+    const int vocab_limit = std::max(1, static_cast<int>(probs.size()));
+    const int fallback = Argmax(probs);
+    const float fallback_prob = probs.empty() ? 1.0f : probs[fallback];
+    const int branch_k = std::clamp(std::max(params.branch_factor, params.beam_width * 2), 1, vocab_limit);
     const auto top = TopK(probs, branch_k);
 
     for (const TokenProb& token_prob : top) {
-      const int child_id = AppendChild(*beam, token_prob.token_id, token_prob.prob, true, false, false);
-      all_new_children.push_back(child_id);
+      const int child_id = AppendChild(node_id, token_prob.token_id, token_prob.prob, true, false, false);
+      if (child_id >= 0) {
+        all_new_children.push_back(child_id);
+      }
+    }
+    if (top.empty()) {
+      const int child_id = AppendChild(node_id, fallback, fallback_prob, true, false, true);
+      if (child_id >= 0) {
+        all_new_children.push_back(child_id);
+      }
     }
   }
 
